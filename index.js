@@ -18,6 +18,7 @@
 import { createDiagnostics } from './diagnostics.js';
 import { installThemePalette } from './theme-palette.js';
 import { floatColors, COLOR_MODE_LABELS } from './float-colors.js';
+import { diffPromptMessages, capturePromptTail, matchesCapturedPrompt, formatPromptInspectMarkdown } from './lib.js';
 
 const MODULE = 'lore_lens';
 const LOG = '[LoreLens]';
@@ -25,7 +26,7 @@ const DB_NAME = 'LoreLens';
 const DB_STORE = 'chats';
 const MAX_CHATS = 40;
 const EDGE = 8;
-const VERSION = '1.5.3'; // keep in sync with manifest.json
+const VERSION = '1.6.0'; // keep in sync with manifest.json
 const BASE_URL = new URL('.', import.meta.url);
 
 const DEFAULTS = Object.freeze({
@@ -1031,6 +1032,8 @@ function tokWanted() {
 
 function onTokGenerationStarted(_type, _opts, dryRun) {
     if (dryRun) return;
+    if (PT.settingsTimer) { clearTimeout(PT.settingsTimer); PT.settingsTimer = 0; }
+    PT.pendingSettings = null;
     PT.first = null;
     PT.squashed = null;
     PT.inter = [];
@@ -1041,6 +1044,7 @@ function onTokGenerationStarted(_type, _opts, dryRun) {
     try {
         const { eventSource, eventTypes: E } = ctx();
         if (E.GENERATE_AFTER_DATA) eventSource.makeLast?.(E.GENERATE_AFTER_DATA, onTokAfterData);
+        if (E.CHAT_COMPLETION_SETTINGS_READY) eventSource.makeLast?.(E.CHAT_COMPLETION_SETTINGS_READY, onTokSettingsReady);
         if (E.GENERATE_AFTER_COMBINE_PROMPTS) eventSource.makeLast?.(E.GENERATE_AFTER_COMBINE_PROMPTS, onTokAfterCombine);
         if (E.CHAT_COMPLETION_PROMPT_READY) eventSource.makeFirst?.(E.CHAT_COMPLETION_PROMPT_READY, onTokPromptReady);
     } catch { /* ignore */ }
@@ -1083,14 +1087,45 @@ function onTokPromptReady(data) {
     }
 }
 
-/** Last listener of GENERATE_AFTER_DATA: what is really sent. */
+/** Last listener of GENERATE_AFTER_DATA: wait briefly for CHAT_COMPLETION_SETTINGS_READY so post-data mutations are included too. */
 function onTokAfterData(data, dryRun) {
     if (dryRun) return;
     const f = PT.first;
     PT.first = null;
     if (!f || !tokWanted()) return;
-    if (Array.isArray(data?.prompt)) f.after = data.prompt.map(m => ({ role: m?.role, text: textOf(m?.content) }));
-    later(() => buildTokRecord(f));
+    if (Array.isArray(data?.prompt)) {
+        f.after = data.prompt.map(m => ({ role: m?.role, text: textOf(m?.content) }));
+        f.stage = 'GENERATE_AFTER_DATA';
+    }
+    const hasSettingsEvent = !!ctx().eventTypes?.CHAT_COMPLETION_SETTINGS_READY;
+    if (hasSettingsEvent) {
+        if (PT.settingsTimer) clearTimeout(PT.settingsTimer);
+        PT.pendingSettings = f;
+        PT.settingsTimer = setTimeout(() => {
+            if (PT.pendingSettings !== f) return;
+            PT.pendingSettings = null;
+            PT.settingsTimer = 0;
+            buildTokRecord(f);
+        }, 250);
+    } else {
+        later(() => buildTokRecord(f));
+    }
+}
+
+/** Last listener of CHAT_COMPLETION_SETTINGS_READY: the exact messages array right before fetch(). */
+function onTokSettingsReady(data) {
+    try {
+        const f = PT.pendingSettings;
+        if (!f || !Array.isArray(data?.messages)) return;
+        if (!matchesCapturedPrompt(data.messages, f.before, textOf)) return;
+        PT.pendingSettings = null;
+        if (PT.settingsTimer) { clearTimeout(PT.settingsTimer); PT.settingsTimer = 0; }
+        f.after = data.messages.map(m => ({ role: m?.role, text: textOf(m?.content) }));
+        f.stage = 'CHAT_COMPLETION_SETTINGS_READY';
+        later(() => buildTokRecord(f));
+    } catch (err) {
+        console.warn(LOG, 'settings prompt capture failed', err);
+    }
 }
 
 // ---- text completion
@@ -1312,25 +1347,52 @@ async function buildCC(f) {
     msgs.reverse();
     if (chatTok > 0) items.add('chat', { g: 'chat', label: `ข้อความในแชท ${msgs.length} ข้อความ`, src: 'แชท' }, chatTok);
 
-    // Changes made by CHAT_COMPLETION_PROMPT_READY / GENERATE_AFTER_DATA listeners.
+    // Changes made by CHAT_COMPLETION_PROMPT_READY / GENERATE_AFTER_DATA / CHAT_COMPLETION_SETTINGS_READY listeners.
     let total = f.leaves.reduce((n, l) => n + l.tok, 0);
+    let mods = null;
+    let tail = null;
     if (Array.isArray(f.after)) {
-        const sig = m => `${m.role}\u0001${m.text}`;
-        const pool = new Map();
-        for (const m of f.before) pool.set(sig(m), (pool.get(sig(m)) ?? 0) + 1);
-        const added = [];
-        for (const m of f.after) {
-            const k = sig(m);
-            if (pool.get(k)) pool.set(k, pool.get(k) - 1); else added.push(m);
-        }
-        const removed = f.before.filter(m => { const k = sig(m); if (pool.get(k)) { pool.set(k, pool.get(k) - 1); return true; } return false; });
-        if (added.length || removed.length) {
-            const plus = (await Promise.all(added.map(m => countTok(m.text)))).reduce((a, b) => a + b, 0);
-            const minus = (await Promise.all(removed.map(m => countTok(m.text)))).reduce((a, b) => a + b, 0);
+        const diff = diffPromptMessages(f.before, f.after, { maxText: 8000 });
+        const hasMods = diff.added.length || diff.edited.length || diff.removed.length;
+        if (hasMods) {
+            await Promise.all([
+                ...diff.added.map(async m => { m.tok = await countTok(m.text); }),
+                ...diff.removed.map(async m => { m.tok = await countTok(m.text); }),
+                ...diff.edited.map(async e => {
+                    const [addTok, remTok] = await Promise.all([
+                        e.addedPart ? countTok(e.addedPart) : 0,
+                        e.removedPart ? countTok(e.removedPart) : 0,
+                    ]);
+                    e.addTok = addTok;
+                    e.remTok = remTok;
+                    e.deltaTok = addTok - remTok;
+                }),
+            ]);
+            const plus = diff.added.reduce((n, m) => n + (m.tok || 0), 0)
+                + diff.edited.reduce((n, e) => n + (e.addTok || 0), 0);
+            const minus = diff.removed.reduce((n, m) => n + (m.tok || 0), 0)
+                + diff.edited.reduce((n, e) => n + (e.remTok || 0), 0);
             const delta = plus - minus;
             total += delta;
-            items.add('mod', { g: 'mod', label: `${added.length ? `เพิ่ม/แก้ ${added.length}` : ''}${added.length && removed.length ? ' · ' : ''}${removed.length ? `เอาออก ${removed.length}` : ''} ข้อความ`, src: 'extension ที่ฟัง PROMPT_READY', delta }, Math.max(0, delta), added.map(m => m.text).join('\n'));
+            const parts = [];
+            if (diff.added.length) parts.push(`เพิ่มใหม่ ${diff.added.length}`);
+            if (diff.edited.length) parts.push(`ถูกแก้ ${diff.edited.length}`);
+            if (diff.removed.length) parts.push(`เอาออก ${diff.removed.length}`);
+            const previewText = [
+                ...diff.added.map(m => `+ [${m.role} #${m.index}] ${m.snippet}`),
+                ...diff.edited.filter(e => e.addedPart).map(e => `~ [${e.role} #${e.index}] +${e.snippet}`),
+                ...diff.removed.map(m => `- [${m.role} #${m.index}] ${m.snippet}`),
+            ].join('\n');
+            items.add('mod', {
+                g: 'mod',
+                label: `${parts.join(' · ')} ข้อความ`,
+                src: f.stage === 'CHAT_COMPLETION_SETTINGS_READY' ? 'extension หลังประกอบ prompt (ถึง SETTINGS_READY)' : 'extension ที่ฟัง PROMPT_READY',
+                delta,
+            }, Math.max(0, delta), previewText);
+            mods = diff;
         }
+        tail = capturePromptTail(f.after, { limit: 6, maxText: 8000 });
+        await Promise.all(tail.map(async m => { m.tok = await countTok(m.text); }));
     }
 
     // Set by extensions but not in this prompt (filtered out, position "none", or removed later).
@@ -1341,7 +1403,7 @@ async function buildCC(f) {
         if (x.removed) unsent.push({ g: 'ext', label: `ตัดข้อความแชทออก ${x.removed} ข้อความ`, src: x.ext, where: 'interceptor', tok: 0, n: 0, text: '', unsent: true, info: true });
     }
 
-    return finishRecord(f, items.list(), unsent, msgs, total);
+    return finishRecord(f, items.list(), unsent, msgs, total, { mods, tail, stage: f.stage || '' });
 }
 
 async function buildTC(f) {
@@ -1393,7 +1455,7 @@ async function buildTC(f) {
     return finishRecord(f, items.list(), unsent, msgs, total);
 }
 
-function finishRecord(f, list, unsent, msgs, total) {
+function finishRecord(f, list, unsent, msgs, total, extra = {}) {
     list.sort((a, b) => TOK_ORDER.indexOf(a.g) - TOK_ORDER.indexOf(b.g) || b.tok - a.tok);
     const groups = {};
     for (const it of list) groups[it.g] = (groups[it.g] ?? 0) + it.tok;
@@ -1408,6 +1470,9 @@ function finishRecord(f, list, unsent, msgs, total) {
         items: list.map(({ g, label, src, key, where, tok, n, text, delta }) => ({ g, label, src, key, where, tok, n, text, ...(delta != null ? { delta } : {}) })),
         unsent,
         msgs,
+        ...(extra.stage ? { stage: extra.stage } : {}),
+        ...(extra.mods ? { mods: extra.mods } : {}),
+        ...(extra.tail?.length ? { tail: extra.tail } : {}),
     };
 }
 
@@ -1419,6 +1484,11 @@ let pendingPromptLink = null;
 function addTokRecord(rec) {
     prompts.unshift(rec);
     prompts.length = Math.min(prompts.length, clamp(Number(settings().historySize) || DEFAULTS.historySize, 5, 200));
+    // Keep full post-assembly diff & prompt tail text only on the newest 10 records so IndexedDB stays light on phones.
+    for (let i = 10; i < prompts.length; i++) {
+        if (prompts[i]?.mods) delete prompts[i].mods;
+        if (prompts[i]?.tail) delete prompts[i].tail;
+    }
     if (!['quiet', 'impersonate'].includes(rec.genType)) pendingPromptLink = rec;
     // the reply can arrive before the breakdown is ready (fast APIs / streaming off)
     if (pendingPromptLink === rec && lastReply && lastReply.at >= rec.ts) { rec.msg = lastReply.msg; pendingPromptLink = null; }
@@ -2051,6 +2121,71 @@ function chatListHTML(rec) {
     </div>`;
 }
 
+function modsDetailHTML(rec) {
+    const mods = rec.mods;
+    if (!mods) return '';
+    const out = [];
+    const roleTag = r => esc(r || '?');
+    const row = (key, badgeCls, badge, title, right, bodyHtml) => {
+        const open = view.tkOpen.has(`${rec.id}:${key}`);
+        return `<div class="ll_tk_row ll_tk_modrow${open ? ' ll_isopen' : ''}" data-tk="${esc(key)}">
+            <div class="ll_tk_line" role="button" tabindex="0" aria-expanded="${open}">
+                <span class="ll_tk_label"><span class="ll_mod_badge ${badgeCls}">${esc(badge)}</span> ${title}</span>
+                <span class="ll_tk_n">${right}</span>
+            </div>
+            <div class="ll_tk_detail">${bodyHtml}</div>
+        </div>`;
+    };
+    (mods.added || []).forEach((m, i) => {
+        const title = `#${m.index}/${m.total} · ${roleTag(m.role)} <span class="ll_mod_snip">${esc(m.snippet)}</span>`;
+        const right = m.tok != null ? `+${fmtN(m.tok)}` : `+${fmtN(m.chars)}ch`;
+        out.push(row(`ma${i}`, 'll_mod_add', 'เพิ่ม', title, right, `<pre class="ll_tk_text">${esc(m.text)}</pre>`));
+    });
+    const editedAdd = (mods.edited || []).filter(e => e.addedPart);
+    const editedTrim = (mods.edited || []).filter(e => !e.addedPart && e.removedPart);
+    editedAdd.forEach((e, i) => {
+        const title = `#${e.index}/${e.total} · ${roleTag(e.role)} <span class="ll_mod_snip">${esc(e.snippet)}</span>`;
+        const right = e.deltaTok != null ? `${e.deltaTok >= 0 ? '+' : ''}${fmtN(e.deltaTok)}` : `+${fmtN(e.addedChars)}ch`;
+        const body = [
+            e.addedPart ? `<div class="ll_mod_sub">ส่วนที่เพิ่ม / ต่อท้าย</div><pre class="ll_tk_text">${esc(e.addedPart)}</pre>` : '',
+            e.removedPart ? `<div class="ll_mod_sub">ส่วนที่ถูกตัดออก</div><pre class="ll_tk_text">${esc(e.removedPart)}</pre>` : '',
+        ].join('');
+        out.push(row(`me${i}`, 'll_mod_edit', e.op === 'append' ? 'ต่อท้าย' : 'แก้', title, right, body));
+    });
+    if (editedTrim.length) {
+        const trimTok = editedTrim.reduce((n, e) => n + (e.remTok || 0), 0);
+        const listHtml = editedTrim.map(e =>
+            `<div class="ll_mod_trim_item"><b>#${e.index} · ${roleTag(e.role)}</b> (−${fmtN(e.remTok || e.removedChars)}${e.remTok ? ' tok' : ' ch'})<pre class="ll_tk_text">${esc(e.removedPart)}</pre></div>`
+        ).join('');
+        out.push(row('mtrim', 'll_mod_trim', 'ตัดส่วนเกิน', `${editedTrim.length} ข้อความ (เช่น ลบแท็ก/สถานะจากประวัติแชท)`, trimTok ? `−${fmtN(trimTok)}` : `${editedTrim.length}`, listHtml));
+    }
+    (mods.removed || []).forEach((m, i) => {
+        const title = `#${m.index}/${m.total} · ${roleTag(m.role)} <span class="ll_mod_snip">${esc(m.snippet)}</span>`;
+        const right = m.tok != null ? `−${fmtN(m.tok)}` : `−${fmtN(m.chars)}ch`;
+        out.push(row(`mr${i}`, 'll_mod_rem', 'ลบ', title, right, `<pre class="ll_tk_text">${esc(m.text)}</pre>`));
+    });
+    return out.join('');
+}
+
+function tailListHTML(rec) {
+    if (!rec.tail?.length) return '';
+    const rows = rec.tail.map((m, i) => {
+        const key = `tl${i}`;
+        const open = view.tkOpen.has(`${rec.id}:${key}`);
+        return `<div class="ll_tk_row ll_tk_modrow${open ? ' ll_isopen' : ''}" data-tk="${key}">
+            <div class="ll_tk_line" role="button" tabindex="0" aria-expanded="${open}">
+                <span class="ll_tk_label"><span class="ll_mod_badge ll_mod_role">${esc(m.role)}</span> #${m.index}/${m.total} <span class="ll_mod_snip">${esc(m.snippet || '(ว่าง)')}</span></span>
+                <span class="ll_tk_n">${m.tok != null ? fmtN(m.tok) : `${fmtN(m.chars)}ch`}</span>
+            </div>
+            <div class="ll_tk_detail"><pre class="ll_tk_text">${esc(m.text)}</pre></div>
+        </div>`;
+    }).join('');
+    const stageNote = rec.stage ? `<span>${esc(rec.stage === 'CHAT_COMPLETION_SETTINGS_READY' ? 'ถึง SETTINGS_READY' : 'ถึง AFTER_DATA')}</span>` : '';
+    return `<div class="ll_section ll_sub">ท้ายสุดก่อนส่ง API (${rec.tail.length} ข้อความสุดท้าย) ${stageNote}</div>
+        <div class="ll_note">แตะแต่ละแถวเพื่ออ่านข้อความเต็มที่ถูกส่งไปอยู่ท้ายพรอมท์จริง (PHI · Omega · Last Boss · prefill)</div>
+        ${rows}`;
+}
+
 function tokGroupsHTML(rec) {
     const prev = prompts[prompts.indexOf(rec) + 1];
     const total = rec.total || 1;
@@ -2080,6 +2215,7 @@ function tokGroupsHTML(rec) {
         }
         html += rows.map(x => tokRowHTML(rec, x.it, x.i)).join('');
         if (g === 'chat') html += chatListHTML(rec);
+        if (g === 'mod') html += modsDetailHTML(rec);
     }
     return html;
 }
@@ -2136,11 +2272,13 @@ function renderTokens(body) {
             ${stackHTML(rec)}
         </div>
         ${tokGroupsHTML(rec)}
+        ${tailListHTML(rec)}
         ${unsent}
         ${avgHTML}
         <div class="ll_note">ตัวเลขเป็นค่าประมาณจาก tokenizer ของ SillyTavern (ชุดเดียวกับหน้า Prompt Itemization) · prompt ที่ extension ฉีดเข้าแชทถูกแยกออกจากข้อความที่ ST รวมไว้ด้วยการค้นหาข้อความของมัน · ชื่อ extension ได้จากไฟล์สคริปต์ที่สั่ง setExtensionPrompt</div>
         <div class="ll_actions ll_export">
             <div class="menu_button ll_act" data-act="tk-copy"><i class="fa-regular fa-copy"></i> คัดลอก</div>
+            ${rec.mods || rec.tail?.length ? '<div class="menu_button ll_act" data-act="tk-inspect"><i class="fa-solid fa-magnifying-glass-chart"></i> คัดลอกท้ายพรอมท์ + diff</div>' : ''}
             <div class="menu_button ll_act" data-act="tk-md"><i class="fa-solid fa-file-lines"></i> .md</div>
             <div class="menu_button ll_act" data-act="tk-json"><i class="fa-solid fa-download"></i> JSON ทุกเทิร์น</div>
         </div>`;
@@ -2170,6 +2308,21 @@ function tokMarkdown(rec, heading = '##') {
         ...rec.items.map(it => `| ${TOK_GROUPS[it.g]?.th ?? it.g} | ${cellMd(it.src)} | ${cellMd(it.label)}${it.n > 1 ? ` ×${it.n}` : ''} | ${cellMd(it.where ?? '')} | ${fmtN(it.tok)} |`),
         '',
     ];
+    if (rec.mods) {
+        const m = rec.mods;
+        L.push(`${h3} รายละเอียดถูกแก้หลังประกอบ prompt (${m.totalBefore} → ${m.totalAfter} ข้อความ)`, '');
+        for (const x of m.added || []) L.push(`- **เพิ่มใหม่** #${x.index}/${x.total} (${x.role}${x.tok != null ? ` · +${fmtN(x.tok)} tok` : ''}): ${cellMd(x.snippet)}`);
+        for (const x of (m.edited || []).filter(e => e.addedPart)) L.push(`- **${x.op === 'append' ? 'ต่อท้าย' : 'แก้'}** #${x.index}/${x.total} (${x.role}${x.deltaTok != null ? ` · ${x.deltaTok >= 0 ? '+' : ''}${fmtN(x.deltaTok)} tok` : ''}): ${cellMd(x.snippet)}`);
+        const trimN = (m.edited || []).filter(e => !e.addedPart && e.removedPart).length;
+        if (trimN) L.push(`- **ตัดส่วนเกิน** ${trimN} ข้อความ`);
+        for (const x of m.removed || []) L.push(`- **เอาออก** #${x.index}/${x.total} (${x.role}): ${cellMd(x.snippet)}`);
+        L.push('');
+    }
+    if (rec.tail?.length) {
+        L.push(`${h3} ท้ายสุดก่อนส่ง API (${rec.tail.length} ข้อความสุดท้าย)`, '', '| ลำดับ | Role | โทเคน | ตัวอย่าง |', '|---|---|---:|---|');
+        for (const m of rec.tail) L.push(`| #${m.index}/${m.total} | ${cellMd(m.role)} | ${m.tok != null ? fmtN(m.tok) : '—'} | ${cellMd(m.snippet || '(ว่าง)')} |`);
+        L.push('');
+    }
     if (rec.unsent?.length) {
         L.push(`${h3} ตั้งไว้แต่ไม่ได้อยู่ใน prompt`, '', '| ที่มา | รายการ | ตำแหน่ง |', '|---|---|---|');
         for (const it of rec.unsent) L.push(`| ${cellMd(it.src)} | ${cellMd(it.label)} | ${cellMd(it.where ?? '')} |`);
@@ -2831,6 +2984,11 @@ async function onBodyClick(e) {
             const md = tokMarkdown(rec, '#');
             if (act === 'tk-md') download(`lorelens_${safeName(chatId)}_tokens_${rec.ts}.md`, md, 'text/markdown');
             else if (await copyText(md)) toast.ok('คัดลอกแล้ว (Markdown)'); else toast.warn('คัดลอกไม่ได้ ลองปุ่ม .md แทน');
+        } else if (act === 'tk-inspect') {
+            const rec = prompts[view.pIndex];
+            if (!rec) return;
+            const md = formatPromptInspectMarkdown(rec);
+            if (await copyText(md)) toast.ok('คัดลอกท้ายพรอมท์ + diff แล้ว'); else download(`lorelens_${safeName(chatId)}_inspect_${rec.ts}.md`, md, 'text/markdown');
         } else if (act === 'tk-json') {
             download(`lorelens_${safeName(chatId)}_tokens.json`, JSON.stringify({ chatId, exported: new Date().toISOString(), prompts }, null, 1), 'application/json');
         } else if (act === 'clear-chat') {
@@ -3175,7 +3333,7 @@ async function reloadWithFreshFiles() {
     try {
         // cache: 'reload' fetches from the server and overwrites the browser's cached copy,
         // so the page reload below picks up the new files.
-        await Promise.all(['index.js', 'diagnostics.js', 'theme-palette.js', 'float-colors.js', 'style.css', 'manifest.json'].map(f =>
+        await Promise.all(['index.js', 'lib.js', 'diagnostics.js', 'theme-palette.js', 'float-colors.js', 'style.css', 'manifest.json'].map(f =>
             fetch(new URL(f, BASE_URL), { cache: 'reload' }).catch(() => null)));
     } finally {
         location.reload();
@@ -3223,6 +3381,7 @@ async function init() {
     const last = (ev, fn) => { if (ev) (eventSource.makeLast ? eventSource.makeLast(ev, fn) : eventSource.on(ev, fn)); };
     first(E.CHAT_COMPLETION_PROMPT_READY, onTokPromptReady);
     last(E.GENERATE_AFTER_DATA, onTokAfterData);
+    last(E.CHAT_COMPLETION_SETTINGS_READY, onTokSettingsReady);
     if (E.GENERATE_BEFORE_COMBINE_PROMPTS) eventSource.on(E.GENERATE_BEFORE_COMBINE_PROMPTS, onTokBeforeCombine);
     last(E.GENERATE_AFTER_COMBINE_PROMPTS, onTokAfterCombine);
     // clearChat() replaces extension_prompts with a new object: watch the new one before anything writes to it
