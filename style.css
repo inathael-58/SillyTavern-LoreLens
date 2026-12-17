@@ -650,7 +650,16 @@ body.reduced-motion :is(.ll_btn[data-state="attention"], .ll_flash, #ll_sheet .l
 #ll_sheet .ll_tk_n { font-size: 0.86em; color: var(--ll-accent); white-space: nowrap; font-variant-numeric: tabular-nums; }
 #ll_sheet .ll_tk_detail { display: none; flex-direction: column; gap: 4px; }
 #ll_sheet .ll_tk_row.ll_isopen .ll_tk_detail { display: flex; }
-#ll_sheet .ll_tk_text { max-height: 220px; overflow-y: auto; padding: 6px 8px; border-radius: var(--ll-r-ctl); font-size: 0.8em; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--ll-soft); }
+#ll_sheet .ll_tk_text { max-height: 220px; overflow-y: auto; padding: 6px 8px; border-radius: var(--ll-r-ctl); font-size: 0.8em; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--ll-soft); margin: 0; }
+#ll_sheet .ll_mod_badge { display: inline-block; padding: 0 5px; margin-right: 4px; border-radius: var(--ll-r-ctl); font-size: 0.78em; font-weight: 700; vertical-align: baseline; background: var(--ll-soft); color: var(--ll-fg); }
+#ll_sheet .ll_mod_add { color: var(--ll-p-ok, var(--ll-accent)); }
+#ll_sheet .ll_mod_edit { color: var(--ll-accent); }
+#ll_sheet .ll_mod_trim { opacity: 0.8; }
+#ll_sheet .ll_mod_rem { color: var(--ll-p-danger, var(--ll-warn)); }
+#ll_sheet .ll_mod_role { font-family: var(--monoFontFamily, ui-monospace, monospace); }
+#ll_sheet .ll_mod_snip { opacity: 0.72; font-size: 0.9em; }
+#ll_sheet .ll_mod_sub { font-size: 0.76em; font-weight: 700; opacity: 0.75; margin-top: 2px; }
+#ll_sheet .ll_mod_trim_item { display: flex; flex-direction: column; gap: 3px; font-size: 0.82em; }
 #ll_sheet .ll_tk_msgs .ll_tk_line .fa-chevron-down { transition: transform 0.15s; }
 #ll_sheet .ll_tk_msgs.ll_isopen .ll_tk_line .fa-chevron-down { transform: rotate(180deg); }
 #ll_sheet .ll_tk_msg { display: flex; align-items: center; gap: 8px; padding: 2px 2px; font-size: 0.82em; }
