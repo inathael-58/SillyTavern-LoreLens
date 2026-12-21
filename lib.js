@@ -269,3 +269,137 @@ export function formatPromptInspectMarkdown(rec) {
     }
     return L.join('\n').trim() + '\n';
 }
+
+/**
+ * Collects World Info scan activations, cuts, and recursion texts across loops in a single turn
+ * while deduplicating by `k` (`${world}.${uid}`) and tracking mid-loop re-activation anomalies.
+ */
+export function createScanCollector() {
+    const activations = [];
+    const cutsRaw = [];
+    const recursion = [];
+    const actByKey = new Map();
+    const cutByKey = new Map();
+    const recSeen = new Set();
+    const repeats = new Map();
+
+    function touchRepeat(k, loop, state, outcome) {
+        let rep = repeats.get(k);
+        if (!rep) {
+            rep = {
+                k,
+                count: 0,
+                firstLoop: loop,
+                lastLoop: loop,
+                loops: [],
+                lastState: state,
+                outcomes: [],
+                removedMidLoop: false,
+            };
+            repeats.set(k, rep);
+        }
+        rep.count++;
+        if (loop < rep.firstLoop) rep.firstLoop = loop;
+        if (loop > rep.lastLoop) rep.lastLoop = loop;
+        if (rep.loops[rep.loops.length - 1] !== loop) rep.loops.push(loop);
+        rep.lastState = state;
+        if (!rep.outcomes.includes(outcome)) rep.outcomes.push(outcome);
+        if (rep.count > 1) rep.removedMidLoop = true;
+        return rep;
+    }
+
+    return {
+        activations,
+        cutsRaw,
+        recursion,
+        repeats,
+        record({ k, entry, outcome, why = null, loop = 1, state = 1, sticky = false, recursionItem = null }) {
+            const tag = outcome === 'cut' ? `cut:${why ?? 'other'}` : 'activated';
+            touchRepeat(k, loop, state, tag);
+            if (outcome === 'cut') {
+                const ck = `${k}\u0000${why ?? 'other'}`;
+                if (!cutByKey.has(ck)) {
+                    const item = { entry, why, loop, state };
+                    cutByKey.set(ck, item);
+                    cutsRaw.push(item);
+                }
+                return;
+            }
+            if (!actByKey.has(k)) {
+                const item = { entry, loop, state, sticky };
+                actByKey.set(k, item);
+                activations.push(item);
+            }
+            if (recursionItem && !recSeen.has(k)) {
+                recSeen.add(k);
+                recursion.push(recursionItem);
+            }
+        },
+        reconcileFinal(finalActivated) {
+            if (!finalActivated) return;
+            const hasKey = typeof finalActivated.has === 'function'
+                ? k => finalActivated.has(k)
+                : k => Array.isArray(finalActivated) && finalActivated.includes(k);
+            for (const k of actByKey.keys()) {
+                if (!hasKey(k)) {
+                    const rep = repeats.get(k);
+                    if (rep) rep.removedMidLoop = true;
+                }
+            }
+        },
+        repeatFor(k) {
+            const rep = repeats.get(k);
+            if (!rep || (rep.count <= 1 && !rep.removedMidLoop)) return null;
+            return {
+                count: rep.count,
+                firstLoop: rep.firstLoop,
+                lastLoop: rep.lastLoop,
+                loops: rep.loops.length <= 12 ? [...rep.loops] : [...rep.loops.slice(0, 6), ...rep.loops.slice(-6)],
+                lastState: rep.lastState,
+                outcomes: [...rep.outcomes],
+                removedMidLoop: rep.removedMidLoop,
+            };
+        },
+        summary() {
+            let repeatedEntries = 0;
+            let totalRepeats = 0;
+            for (const rep of repeats.values()) {
+                if (rep.count > 1 || rep.removedMidLoop) {
+                    repeatedEntries++;
+                    totalRepeats += Math.max(1, rep.count);
+                }
+            }
+            return { repeatedEntries, totalRepeats };
+        },
+    };
+}
+
+/** Thai diagnostic explanation for an entry that repeated across scan loops or was removed mid-loop. */
+export function formatRepeatWarningTh(rep) {
+    if (!rep || (rep.count <= 1 && !rep.removedMidLoop)) return '';
+    if (rep.count > 1) {
+        const range = rep.firstLoop === rep.lastLoop ? `รอบที่ ${rep.firstLoop}` : `รอบที่ ${rep.firstLoop}–${rep.lastLoop}`;
+        return `เอนทรีนี้ถูกสแกนและติดซ้ำ ${rep.count} รอบในการสแกนเดียว (${range}): มักเกิดจาก extension อื่นลบเอนทรีออกจาก activated กลางลูป (เช่น overCap / cap ต่อเทิร์นที่น้อยกว่าจำนวน constant) ทำให้ ST คิดว่ายังไม่เคยสแกนและดึงกลับมาซ้ำ`;
+    }
+    return `เอนทรีนี้ถูกสแกนติดในรอบที่ ${rep.firstLoop} แต่ถูกลบออกจาก activated ก่อนจบการสแกน (มักเกิดจาก extension อื่นตัดออกกลางทาง เช่น overCap หรือเบรกฉุกเฉิน)`;
+}
+
+/**
+ * Deduplicate items within a single scan by key so legacy IndexedDB records with repeated rows
+ * never inflate per-chat aggregate() counts.
+ */
+export function dedupeScanItems(items, keyOf = x => x?.k) {
+    const unique = [];
+    const repeatCounts = new Map();
+    const seen = new Set();
+    for (const item of items ?? []) {
+        const k = keyOf(item);
+        if (k == null) { unique.push(item); continue; }
+        repeatCounts.set(k, (repeatCounts.get(k) ?? 0) + 1);
+        if (seen.has(k)) continue;
+        seen.add(k);
+        unique.push(item);
+    }
+    return { unique, repeatCounts };
+}
+

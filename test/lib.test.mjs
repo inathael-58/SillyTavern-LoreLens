@@ -6,6 +6,9 @@ import {
     capturePromptTail,
     matchesCapturedPrompt,
     formatPromptInspectMarkdown,
+    createScanCollector,
+    formatRepeatWarningTh,
+    dedupeScanItems,
 } from '../lib.js';
 
 test('splitEditChunks isolates appended suffix and trimmed suffix cleanly', () => {
@@ -112,3 +115,65 @@ test('formatPromptInspectMarkdown prints added, edited, removed, and tail sectio
     assert.match(md, /ท้ายสุดก่อนส่ง API/);
     assert.match(md, /\[Last Boss\]/);
 });
+
+test('createScanCollector deduplicates 100 consecutive loop triggers into 1 activation and 1 recursion item', () => {
+    const col = createScanCollector();
+    const npc = { world: 'BookA', uid: 7, comment: 'NPC X', content: 'NPC X mentions NPC X' };
+    for (let loop = 1; loop <= 100; loop++) {
+        col.record({
+            k: 'BookA.7',
+            entry: npc,
+            outcome: 'activated',
+            loop,
+            state: loop === 1 ? 1 : 2,
+            recursionItem: { k: 'BookA.7', title: 'NPC X', content: npc.content, loop },
+        });
+    }
+    assert.equal(col.activations.length, 1);
+    assert.equal(col.recursion.length, 1);
+    const rep = col.repeatFor('BookA.7');
+    assert.equal(rep.count, 100);
+    assert.equal(rep.firstLoop, 1);
+    assert.equal(rep.lastLoop, 100);
+    assert.equal(rep.removedMidLoop, true);
+    assert.deepEqual(col.summary(), { repeatedEntries: 1, totalRepeats: 100 });
+    const warn = formatRepeatWarningTh(rep);
+    assert.match(warn, /ติดซ้ำ 100 รอบ/);
+    assert.match(warn, /รอบที่ 1–100/);
+});
+
+test('createScanCollector flags alternating activation/cut(budget) and mid-loop removals without duplicate rows', () => {
+    const col = createScanCollector();
+    const npc = { world: 'BookA', uid: 9, comment: 'NPC Y', content: 'body' };
+    col.record({ k: 'BookA.9', entry: npc, outcome: 'activated', loop: 1, state: 1 });
+    col.record({ k: 'BookA.9', entry: npc, outcome: 'cut', why: 'budget', loop: 2, state: 2 });
+    col.record({ k: 'BookA.9', entry: npc, outcome: 'activated', loop: 3, state: 2 });
+    col.record({ k: 'BookA.9', entry: npc, outcome: 'cut', why: 'budget', loop: 4, state: 2 });
+    assert.equal(col.activations.length, 1);
+    assert.equal(col.cutsRaw.length, 1);
+    const rep = col.repeatFor('BookA.9');
+    assert.equal(rep.count, 4);
+    assert.equal(rep.removedMidLoop, true);
+    assert.deepEqual(rep.outcomes, ['activated', 'cut:budget']);
+
+    // Single-loop activation later removed before final state
+    const col2 = createScanCollector();
+    col2.record({ k: 'BookA.10', entry: { world: 'BookA', uid: 10 }, outcome: 'activated', loop: 1, state: 1 });
+    assert.equal(col2.repeatFor('BookA.10'), null, 'no anomaly before final reconciliation');
+    col2.reconcileFinal(new Set());
+    const rep2 = col2.repeatFor('BookA.10');
+    assert.equal(rep2.count, 1);
+    assert.equal(rep2.removedMidLoop, true);
+    assert.match(formatRepeatWarningTh(rep2), /ถูกลบออกจาก activated ก่อนจบการสแกน/);
+});
+
+test('dedupeScanItems counts at most 1 hit per entry per scan even for legacy duplicate IndexedDB records', () => {
+    const legacyHits = Array.from({ length: 100 }, () => ({ k: 'BookA.7', title: 'NPC X', reason: 'keyword' }));
+    legacyHits.push({ k: 'BookA.2', title: 'World Rule', reason: 'constant' });
+    const { unique, repeatCounts } = dedupeScanItems(legacyHits);
+    assert.equal(unique.length, 2);
+    assert.deepEqual(unique.map(x => x.k), ['BookA.7', 'BookA.2']);
+    assert.equal(repeatCounts.get('BookA.7'), 100);
+    assert.equal(repeatCounts.get('BookA.2'), 1);
+});
+
