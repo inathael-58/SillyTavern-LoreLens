@@ -26,7 +26,7 @@ const DB_NAME = 'LoreLens';
 const DB_STORE = 'chats';
 const MAX_CHATS = 40;
 const EDGE = 8;
-const VERSION = '1.6.1'; // keep in sync with manifest.json
+const VERSION = '1.6.2'; // keep in sync with manifest.json
 const BASE_URL = new URL('.', import.meta.url);
 
 const DEFAULTS = Object.freeze({
@@ -583,7 +583,7 @@ function onWorldInfoActivated(entries) {
     try {
         const r = finished ?? run;
         if (!r || r.dry) return;
-        if (Array.isArray(entries) && entries.length) {
+        if (Array.isArray(entries)) {
             r.collector?.reconcileFinal(new Set(entries.map(entryKey)));
         } else if (r.lastActivatedKeys) {
             r.collector?.reconcileFinal(r.lastActivatedKeys);
@@ -612,7 +612,7 @@ function commit(r) {
         if (rep) x.repeats = rep;
         return x;
     });
-    const repeatSummary = r.collector?.summary() ?? { repeatedEntries: 0, totalRepeats: 0 };
+    const repeatSummary = r.collector?.summary() ?? { repeatedEntries: 0, totalRepeats: 0, removedEntries: 0 };
     const rec = {
         id: `${r.ts}${Math.random().toString(36).slice(2, 5)}`,
         ts: r.ts,
@@ -623,7 +623,7 @@ function commit(r) {
         total: r.catalog.length,
         hits: r.hits,
         cuts: r.cuts,
-        repeats: repeatSummary.repeatedEntries ? repeatSummary : null,
+        repeats: (repeatSummary.repeatedEntries || repeatSummary.removedEntries) ? repeatSummary : null,
         near: null,
     };
     catalog = r.catalog.filter(x => !x.entry.disable && !x.entry.constant && Array.isArray(x.entry.key) && x.entry.key.length)
@@ -1653,7 +1653,7 @@ function updateButton() {
     button.classList.toggle('ll_hidden', !s.enabled || !s.showButton);
     if (alertState) button.dataset.state = alertState; else delete button.dataset.state;
     button.title = last
-        ? `Lore Lens — ติด ${n} เอนทรี${last.overflow ? ' · งบ token เต็ม!' : ''}${last.repeats?.repeatedEntries ? ` · ติดซ้ำข้ามรอบ ${last.repeats.totalRepeats} ครั้ง` : ''}`
+        ? `Lore Lens — ติด ${n} เอนทรี${last.overflow ? ' · งบ token เต็ม!' : ''}${last.repeats?.repeatedEntries ? ` · ติดซ้ำข้ามรอบ ${last.repeats.totalRepeats} ครั้ง` : ''}${last.repeats?.removedEntries ? ` · ถูกตัดออก ${last.repeats.removedEntries}` : ''}`
         : 'Lore Lens — เอนทรีที่ติดและคีย์เวิร์ดที่ทำให้ติด';
 }
 
@@ -1959,7 +1959,7 @@ function hitRowHTML(rec, kind) {
     const lead = kind === 'hit' ? reasonBadge(rec) : `<span class="ll_reason ll_why" title="${esc(why.th)}"><i class="${why.icon}"></i></span>`;
     const loopBadge = rec.state === 2 || (rec.loop > 1 && rec.state !== 3) ? `<span class="ll_badge" title="ติดจาก recursion รอบที่ ${rec.loop}">R${rec.loop}</span>` : '';
     const repBadge = rec.repeats
-        ? `<span class="ll_badge ll_bad" title="${esc(formatRepeatWarningTh(rec.repeats))}"><i class="fa-solid fa-triangle-exclamation"></i> ${rec.repeats.count > 1 ? `×${rec.repeats.count}` : 'ถูกตัดกลางลูป'}</span>`
+        ? `<span class="ll_badge ll_bad" title="${esc(formatRepeatWarningTh(rec.repeats))}"><i class="fa-solid fa-triangle-exclamation"></i> ${rec.repeats.count > 1 ? `×${rec.repeats.count}` : 'ถูกตัดออก'}</span>`
         : '';
     let sub = '';
     if (kind === 'hit') {
@@ -2077,7 +2077,10 @@ function render() {
         if (scan.overflow) summary.push('<span class="ll_pill ll_bad" title="มีเอนทรีถูกตัดเพราะงบ token ของ World Info เต็ม"><i class="fa-solid fa-triangle-exclamation"></i> งบเต็ม</span>');
         const repSum = scan.repeats;
         if (repSum?.repeatedEntries) {
-            summary.push(`<span class="ll_pill ll_bad" title="มี ${repSum.repeatedEntries} เอนทรีที่ถูกสแกนติดซ้ำข้ามรอบหรือถูกลบกลางลูป (มักเกิดจาก extension อื่นลบเอนทรีออกจาก activated กลางลูป)"><i class="fa-solid fa-triangle-exclamation"></i> ติดซ้ำข้ามรอบ ${repSum.totalRepeats} ครั้ง</span>`);
+            summary.push(`<span class="ll_pill ll_bad" title="มี ${repSum.repeatedEntries} เอนทรีที่ถูกสแกนติดซ้ำข้ามรอบในการสแกนเดียว (มักเกิดจาก extension อื่นลบเอนทรีออกจาก activated กลางลูป)"><i class="fa-solid fa-triangle-exclamation"></i> ติดซ้ำข้ามรอบ ${repSum.totalRepeats} ครั้ง</span>`);
+        }
+        if (repSum?.removedEntries) {
+            summary.push(`<span class="ll_pill ll_bad" title="มี ${repSum.removedEntries} เอนทรีที่สแกนติดแล้วแต่ถูก extension อื่นตัดออกก่อนส่งเข้า prompt"><i class="fa-solid fa-triangle-exclamation"></i> ถูกตัดออก ${repSum.removedEntries}</span>`);
         }
         const list = uniqueHits.length
             ? groupHTML(uniqueHits, 'hit')
