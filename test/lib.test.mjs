@@ -9,6 +9,7 @@ import {
     createScanCollector,
     formatRepeatWarningTh,
     dedupeScanItems,
+    summarizeBookStats,
 } from '../lib.js';
 
 test('splitEditChunks isolates appended suffix and trimmed suffix cleanly', () => {
@@ -180,4 +181,68 @@ test('dedupeScanItems counts at most 1 hit per entry per scan even for legacy du
     assert.equal(repeatCounts.get('BookA.7'), 100);
     assert.equal(repeatCounts.get('BookA.2'), 1);
 });
+
+test('summarizeBookStats returns empty structure on empty history and aggregates multi-scan stats strictly by book', () => {
+    const empty = summarizeBookStats([], 'BookA', { chatId: 'chat1' });
+    assert.deepEqual(empty, { apiVersion: 1, chatId: 'chat1', book: 'BookA', scans: 0, latestTs: 0, entries: {} });
+
+    const history = [
+        // newest scan (ago = 0)
+        {
+            ts: 2000,
+            hits: [
+                // duplicate rows in same scan should count once
+                { k: 'BookA.7', world: 'BookA', uid: 7, loop: 2, reason: 'keyword', prim: { key: 'ยา', src: { type: 'mes', who: 'user' }, warn: 'midword', snip: ['พ', 'ยา', 'ยาม'] }, repeats: { count: 3, removedMidLoop: true } },
+                { k: 'BookA.7', world: 'BookA', uid: 7, loop: 3, reason: 'keyword', prim: { key: 'ยา', src: { type: 'mes', who: 'user' }, warn: 'midword', snip: ['พ', 'ยา', 'ยาม'] } },
+                { k: 'OtherBook.7', world: 'OtherBook', uid: 7, loop: 1, reason: 'constant' },
+            ],
+            cuts: [
+                { k: 'BookA.8', world: 'BookA', uid: 8, why: 'budget' },
+                { k: 'BookA.8', world: 'BookA', uid: 8, why: 'budget' },
+            ],
+            near: [
+                { k: 'BookA.9', world: 'BookA', uid: 9, why: 'secondary' },
+            ],
+        },
+        // older scan (ago = 1)
+        {
+            ts: 1000,
+            hits: [
+                { k: 'BookA.7', world: 'BookA', uid: 7, loop: 1, reason: 'keyword', prim: { key: 'Cody', src: { type: 'rec' } } },
+                { k: 'BookA.8', world: 'BookA', uid: 8, loop: 1, reason: 'constant' },
+            ],
+            cuts: [],
+            near: [],
+        },
+    ];
+
+    const res = summarizeBookStats(history, 'BookA', { chatId: 'chat1' });
+    assert.equal(res.apiVersion, 1);
+    assert.equal(res.scans, 2);
+    assert.equal(res.latestTs, 2000);
+    assert.deepEqual(Object.keys(res.entries).sort(), ['7', '8', '9']);
+
+    const e7 = res.entries['7'];
+    assert.equal(e7.hits, 2);
+    assert.equal(e7.lastHitAgo, 0);
+    assert.equal(e7.lastLoop, 2);
+    assert.deepEqual(e7.keyHits, { 'ยา': 1, Cody: 1 });
+    assert.deepEqual(e7.src, { user: 1, bot: 0, rec: 1, other: 0 });
+    assert.equal(e7.midwordHits, 1);
+    assert.deepEqual(e7.midwordSample, { key: 'ยา', snip: ['พ', 'ยา', 'ยาม'] });
+    assert.equal(e7.repeatAnomalies, 1);
+
+    const e8 = res.entries['8'];
+    assert.equal(e8.hits, 1);
+    assert.equal(e8.lastHitAgo, 1);
+    assert.equal(e8.lastLoop, 1);
+    assert.deepEqual(e8.cuts, { budget: 1 });
+
+    const e9 = res.entries['9'];
+    assert.equal(e9.hits, 0);
+    assert.equal(e9.lastHitAgo, null);
+    assert.equal(e9.lastLoop, 0);
+    assert.deepEqual(e9.near, { secondary: 1 });
+});
+
 

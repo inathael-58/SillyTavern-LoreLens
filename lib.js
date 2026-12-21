@@ -406,3 +406,95 @@ export function dedupeScanItems(items, keyOf = x => x?.k) {
     return { unique, repeatCounts };
 }
 
+/**
+ * Aggregate per-entry trigger statistics for one lorebook across a chat's scan history (newest first).
+ * Pure logic (no DOM / no ST imports) exposed via globalThis.LoreLens.statsForBook / statsForEntry.
+ */
+export function summarizeBookStats(history, bookName, { chatId = '' } = {}) {
+    const scans = Array.isArray(history) ? history : [];
+    const entries = {};
+    const touch = (uid) => {
+        const key = String(uid);
+        if (!entries[key]) {
+            entries[key] = {
+                uid: Number(uid),
+                hits: 0,
+                lastHitAgo: null,
+                lastLoop: 0,
+                reasons: {},
+                keyHits: {},
+                src: { user: 0, bot: 0, rec: 0, other: 0 },
+                midwordHits: 0,
+                midwordSample: null,
+                cuts: {},
+                near: {},
+                repeatAnomalies: 0,
+            };
+        }
+        return entries[key];
+    };
+
+    for (let ago = 0; ago < scans.length; ago++) {
+        const scan = scans[ago];
+        const anomalySeen = new Set();
+
+        for (const h of dedupeScanItems(scan?.hits).unique) {
+            if (!h || h.world !== bookName) continue;
+            const rec = touch(h.uid);
+            rec.hits++;
+            if (rec.lastHitAgo === null) {
+                rec.lastHitAgo = ago;
+                rec.lastLoop = Number(h.loop) || 1;
+            }
+            const reason = h.reason ?? 'unknown';
+            rec.reasons[reason] = (rec.reasons[reason] ?? 0) + 1;
+            if (reason === 'keyword' && h.prim) {
+                if (h.prim.key != null) rec.keyHits[h.prim.key] = (rec.keyHits[h.prim.key] ?? 0) + 1;
+                const t = h.prim.src?.type;
+                if (t === 'mes' || t === 'far') {
+                    const who = h.prim.src?.who;
+                    if (who === 'user' || who === 'bot') rec.src[who]++;
+                    else rec.src.other++;
+                } else if (t === 'rec') rec.src.rec++;
+                else rec.src.other++;
+                if (h.prim.warn === 'midword') {
+                    rec.midwordHits++;
+                    if (!rec.midwordSample) rec.midwordSample = { key: h.prim.key, snip: h.prim.snip ?? null };
+                }
+            }
+            if ((h.repeats?.count > 1 || h.repeats?.removedMidLoop) && !anomalySeen.has(String(h.uid))) {
+                anomalySeen.add(String(h.uid));
+                rec.repeatAnomalies++;
+            }
+        }
+
+        for (const c of dedupeScanItems(scan?.cuts).unique) {
+            if (!c || c.world !== bookName) continue;
+            const rec = touch(c.uid);
+            const why = c.why ?? 'other';
+            rec.cuts[why] = (rec.cuts[why] ?? 0) + 1;
+            if ((c.repeats?.count > 1 || c.repeats?.removedMidLoop) && !anomalySeen.has(String(c.uid))) {
+                anomalySeen.add(String(c.uid));
+                rec.repeatAnomalies++;
+            }
+        }
+
+        for (const n of dedupeScanItems(scan?.near).unique) {
+            if (!n || n.world !== bookName) continue;
+            const rec = touch(n.uid);
+            const why = n.why ?? 'other';
+            rec.near[why] = (rec.near[why] ?? 0) + 1;
+        }
+    }
+
+    return {
+        apiVersion: 1,
+        chatId,
+        book: bookName,
+        scans: scans.length,
+        latestTs: scans[0]?.ts ?? 0,
+        entries,
+    };
+}
+
+
