@@ -18,7 +18,7 @@
 import { createDiagnostics } from './diagnostics.js';
 import { installThemePalette } from './theme-palette.js';
 import { floatColors, COLOR_MODE_LABELS } from './float-colors.js';
-import { diffPromptMessages, capturePromptTail, matchesCapturedPrompt, formatPromptInspectMarkdown } from './lib.js';
+import { diffPromptMessages, capturePromptTail, matchesCapturedPrompt, formatPromptInspectMarkdown, createScanCollector, formatRepeatWarningTh, dedupeScanItems } from './lib.js';
 
 const MODULE = 'lore_lens';
 const LOG = '[LoreLens]';
@@ -26,7 +26,7 @@ const DB_NAME = 'LoreLens';
 const DB_STORE = 'chats';
 const MAX_CHATS = 40;
 const EDGE = 8;
-const VERSION = '1.6.0'; // keep in sync with manifest.json
+const VERSION = '1.6.1'; // keep in sync with manifest.json
 const BASE_URL = new URL('.', import.meta.url);
 
 const DEFAULTS = Object.freeze({
@@ -528,6 +528,7 @@ function onScanDone(args) {
         const loop = Number(args.state.loopCount) || 1;
         if (loop === 1 || !run) {
             const sorted = Array.isArray(args.sortedEntries) ? args.sortedEntries : [];
+            const collector = createScanCollector();
             run = {
                 ts: Date.now(),
                 genType: gen.type,
@@ -541,9 +542,11 @@ function onScanDone(args) {
                     delay: isEffect(args.timedEffects, 'delay', e),
                     filtered: charFiltered(e),
                 })),
-                activations: [],
-                cutsRaw: [],
-                recursion: [],
+                collector,
+                activations: collector.activations,
+                cutsRaw: collector.cutsRaw,
+                recursion: collector.recursion,
+                lastActivatedKeys: null,
                 loops: 0,
             };
             finished = null;
@@ -552,18 +555,20 @@ function onScanDone(args) {
         r.loops = loop;
         const state = Number(args.state.current) || 1;
         const activated = args.activated?.entries instanceof Map ? args.activated.entries : new Map();
+        r.lastActivatedKeys = new Set(activated.keys());
         const all = args.new?.all ?? [];
         const ok = new Set(args.new?.successful ?? []);
         for (const e of all) {
             const k = entryKey(e);
-            if (!ok.has(e)) { r.cutsRaw.push({ entry: e, why: 'prob', loop, state }); continue; }
-            if (!activated.has(k)) { r.cutsRaw.push({ entry: e, why: 'budget', loop, state }); continue; }
-            r.activations.push({ entry: e, loop, state, sticky: isEffect(args.timedEffects, 'sticky', e) });
-            if (!e.preventRecursion && e.content) r.recursion.push({ k, title: titleOf(e), content: String(e.content), loop });
+            if (!ok.has(e)) { r.collector.record({ k, entry: e, outcome: 'cut', why: 'prob', loop, state }); continue; }
+            if (!activated.has(k)) { r.collector.record({ k, entry: e, outcome: 'cut', why: 'budget', loop, state }); continue; }
+            const recursionItem = !e.preventRecursion && e.content ? { k, title: titleOf(e), content: String(e.content), loop } : null;
+            r.collector.record({ k, entry: e, outcome: 'activated', loop, state, sticky: isEffect(args.timedEffects, 'sticky', e), recursionItem });
         }
         r.overflow = !!args.budget?.overflowed;
         r.budget = Number(args.budget?.current) || null;
         if (Number(args.state.next) === 0) {
+            r.collector.reconcileFinal(r.lastActivatedKeys);
             finished = r;
             run = null;
             // No WORLD_INFO_ACTIVATED will follow when nothing activated.
@@ -574,10 +579,15 @@ function onScanDone(args) {
     }
 }
 
-function onWorldInfoActivated() {
+function onWorldInfoActivated(entries) {
     try {
         const r = finished ?? run;
         if (!r || r.dry) return;
+        if (Array.isArray(entries) && entries.length) {
+            r.collector?.reconcileFinal(new Set(entries.map(entryKey)));
+        } else if (r.lastActivatedKeys) {
+            r.collector?.reconcileFinal(r.lastActivatedKeys);
+        }
         run = null;
         finished = null;
         commit(r);
@@ -590,8 +600,19 @@ function commit(r) {
     gen.pending = false;
     finished = null;
     if (settings().ignoreQuiet && r.genType === 'quiet') return;
-    r.hits = r.activations.map(a => analyzeHit(a, r));
-    r.cuts = r.cutsRaw.map(c => analyzeCut(c, r));
+    r.hits = r.activations.map(a => {
+        const h = analyzeHit(a, r);
+        const rep = r.collector?.repeatFor(h.k);
+        if (rep) h.repeats = rep;
+        return h;
+    });
+    r.cuts = r.cutsRaw.map(c => {
+        const x = analyzeCut(c, r);
+        const rep = r.collector?.repeatFor(x.k);
+        if (rep) x.repeats = rep;
+        return x;
+    });
+    const repeatSummary = r.collector?.summary() ?? { repeatedEntries: 0, totalRepeats: 0 };
     const rec = {
         id: `${r.ts}${Math.random().toString(36).slice(2, 5)}`,
         ts: r.ts,
@@ -602,6 +623,7 @@ function commit(r) {
         total: r.catalog.length,
         hits: r.hits,
         cuts: r.cuts,
+        repeats: repeatSummary.repeatedEntries ? repeatSummary : null,
         near: null,
     };
     catalog = r.catalog.filter(x => !x.entry.disable && !x.entry.constant && Array.isArray(x.entry.key) && x.entry.key.length)
@@ -1623,14 +1645,15 @@ function updateButton() {
     if (!button) return;
     const s = settings();
     const last = history[0];
-    const n = last ? last.hits.length : null;
+    const hitCount = scan => dedupeScanItems(scan?.hits).unique.length;
+    const n = last ? hitCount(last) : null;
     // ring style: this scan compared with the busiest scan of this chat
-    const most = Math.max(1, ...history.map(h => h.hits.length));
+    const most = Math.max(1, ...history.map(hitCount));
     setCount(button, n, n == null ? 0 : n / most);
     button.classList.toggle('ll_hidden', !s.enabled || !s.showButton);
     if (alertState) button.dataset.state = alertState; else delete button.dataset.state;
     button.title = last
-        ? `Lore Lens — ติด ${last.hits.length} เอนทรี${last.overflow ? ' · งบ token เต็ม!' : ''}`
+        ? `Lore Lens — ติด ${n} เอนทรี${last.overflow ? ' · งบ token เต็ม!' : ''}${last.repeats?.repeatedEntries ? ` · ติดซ้ำข้ามรอบ ${last.repeats.totalRepeats} ครั้ง` : ''}`
         : 'Lore Lens — เอนทรีที่ติดและคีย์เวิร์ดที่ทำให้ติด';
 }
 
@@ -1935,6 +1958,9 @@ function hitRowHTML(rec, kind) {
     const why = kind !== 'hit' ? WHY[rec.why] ?? WHY.other : null;
     const lead = kind === 'hit' ? reasonBadge(rec) : `<span class="ll_reason ll_why" title="${esc(why.th)}"><i class="${why.icon}"></i></span>`;
     const loopBadge = rec.state === 2 || (rec.loop > 1 && rec.state !== 3) ? `<span class="ll_badge" title="ติดจาก recursion รอบที่ ${rec.loop}">R${rec.loop}</span>` : '';
+    const repBadge = rec.repeats
+        ? `<span class="ll_badge ll_bad" title="${esc(formatRepeatWarningTh(rec.repeats))}"><i class="fa-solid fa-triangle-exclamation"></i> ${rec.repeats.count > 1 ? `×${rec.repeats.count}` : 'ถูกตัดกลางลูป'}</span>`
+        : '';
     let sub = '';
     if (kind === 'hit') {
         sub = rec.reason === 'keyword' && rec.prim
@@ -1947,7 +1973,7 @@ function hitRowHTML(rec, kind) {
         <div class="ll_row_head" role="button" tabindex="0" aria-expanded="${open}">
             ${lead}
             <div class="ll_row_main">
-                <div class="ll_row_title">${esc(rec.title)}${loopBadge}</div>
+                <div class="ll_row_title">${esc(rec.title)}${loopBadge}${repBadge}</div>
                 <div class="ll_row_sub">${sub}</div>
             </div>
             <i class="fa-solid fa-chevron-down ll_caret"></i>
@@ -1958,6 +1984,9 @@ function hitRowHTML(rec, kind) {
 
 function detailHTML(rec, kind) {
     const parts = [];
+    if (rec.repeats) {
+        parts.push(`<div class="ll_note ll_warn"><i class="fa-solid fa-triangle-exclamation"></i> ${esc(formatRepeatWarningTh(rec.repeats))}</div>`);
+    }
     if (rec.prim) {
         parts.push(`<div class="ll_dl"><span>เจอที่</span><div><i class="${srcIcon(rec.prim.src)}"></i> ${esc(srcLabel(rec.prim.src))}</div></div>`);
         parts.push(snipHTML(rec.prim));
@@ -1988,9 +2017,10 @@ function detailHTML(rec, kind) {
 }
 
 function groupHTML(list, kind) {
-    if (!settings().groupByBook) return list.map(r => hitRowHTML(r, kind)).join('');
+    const deduped = dedupeScanItems(list).unique;
+    if (!settings().groupByBook) return deduped.map(r => hitRowHTML(r, kind)).join('');
     const groups = new Map();
-    for (const r of list) {
+    for (const r of deduped) {
         if (!groups.has(r.world)) groups.set(r.world, []);
         groups.get(r.world).push(r);
     }
@@ -2012,12 +2042,14 @@ function render() {
     sheet.querySelector('.ll_prev').classList.toggle('ll_disabled', idx >= list.length - 1);
     sheet.querySelector('.ll_next').classList.toggle('ll_disabled', idx <= 0);
     sheet.querySelector('.ll_nav').classList.toggle('ll_hidenav', view.tab === 'stats' || view.tab === 'report');
-    const nearN = scan?.near == null ? '…' : scan.near.length + scan.cuts.length;
+    const uniqueHits = scan ? dedupeScanItems(scan.hits).unique : [];
+    const uniqueCuts = scan ? dedupeScanItems(scan.cuts).unique : [];
+    const nearN = scan?.near == null ? '…' : scan.near.length + uniqueCuts.length;
     sheet.querySelectorAll('.ll_tab').forEach(t => {
         t.classList.toggle('ll_active', t.dataset.tab === view.tab);
         t.setAttribute('aria-selected', String(t.dataset.tab === view.tab));
         const n = t.querySelector('.ll_n');
-        if (n) n.textContent = t.dataset.tab === 'tok' ? (prompts[0] ? compactN(prompts[0].total) : '') : scan ? (t.dataset.tab === 'hit' ? scan.hits.length : nearN) : '';
+        if (n) n.textContent = t.dataset.tab === 'tok' ? (prompts[0] ? compactN(prompts[0].total) : '') : scan ? (t.dataset.tab === 'hit' ? uniqueHits.length : nearN) : '';
     });
 
     const body = sheet.querySelector('.ll_body');
@@ -2031,21 +2063,25 @@ function render() {
     if (view.tab === 'hit') {
         const summary = [];
         const bySrc = { user: 0, bot: 0, rec: 0, other: 0 };
-        for (const h of scan.hits) {
+        for (const h of uniqueHits) {
             const t = h.prim?.src?.type;
             if (t === 'mes') bySrc[h.prim.src.who]++;
             else if (t === 'rec') bySrc.rec++;
             else bySrc.other++;
         }
-        summary.push(`<span class="ll_pill"><b>${scan.hits.length}</b> เอนทรี</span>`);
+        summary.push(`<span class="ll_pill"><b>${uniqueHits.length}</b> เอนทรี</span>`);
         if (bySrc.user) summary.push(`<span class="ll_pill"><i class="fa-solid fa-user"></i> ${bySrc.user}</span>`);
         if (bySrc.bot) summary.push(`<span class="ll_pill"><i class="fa-solid fa-robot"></i> ${bySrc.bot}</span>`);
         if (bySrc.rec) summary.push(`<span class="ll_pill"><i class="fa-solid fa-arrows-rotate"></i> ${bySrc.rec}</span>`);
         if (scan.loops > 1) summary.push(`<span class="ll_pill" title="จำนวนรอบการสแกน (recursion)">${scan.loops} รอบ</span>`);
         if (scan.overflow) summary.push('<span class="ll_pill ll_bad" title="มีเอนทรีถูกตัดเพราะงบ token ของ World Info เต็ม"><i class="fa-solid fa-triangle-exclamation"></i> งบเต็ม</span>');
-        const list = scan.hits.length
-            ? groupHTML(scan.hits, 'hit')
-            : `<div class="ll_empty ll_small">ไม่มีเอนทรีไหนติดในการสแกนครั้งนี้${scan.cuts.length ? `<br><small>มี ${scan.cuts.length} เอนทรีถูกตัดออก — ดูแท็บ “เกือบติด”</small>` : ''}</div>`;
+        const repSum = scan.repeats;
+        if (repSum?.repeatedEntries) {
+            summary.push(`<span class="ll_pill ll_bad" title="มี ${repSum.repeatedEntries} เอนทรีที่ถูกสแกนติดซ้ำข้ามรอบหรือถูกลบกลางลูป (มักเกิดจาก extension อื่นลบเอนทรีออกจาก activated กลางลูป)"><i class="fa-solid fa-triangle-exclamation"></i> ติดซ้ำข้ามรอบ ${repSum.totalRepeats} ครั้ง</span>`);
+        }
+        const list = uniqueHits.length
+            ? groupHTML(uniqueHits, 'hit')
+            : `<div class="ll_empty ll_small">ไม่มีเอนทรีไหนติดในการสแกนครั้งนี้${uniqueCuts.length ? `<br><small>มี ${uniqueCuts.length} เอนทรีถูกตัดออก — ดูแท็บ “เกือบติด”</small>` : ''}</div>`;
         const at = scan.msg ? locateMessage(scan.msg) : -1;
         const link = at >= 0
             ? `<div class="ll_msglink" role="button" tabindex="0" data-act="rep-open" data-i="${at}" data-s="${scan.msg.swipe}"><i class="fa-solid fa-reply fa-flip-horizontal"></i> คำตอบที่ได้: ข้อความ #${at}${scan.msg.swipe ? ` · swipe ${scan.msg.swipe + 1}` : ''}<span>ดูรายงาน <i class="fa-solid fa-chevron-right"></i></span></div>`
@@ -2056,7 +2092,7 @@ function render() {
             body.innerHTML = '<div class="ll_empty ll_small"><i class="fa-solid fa-spinner fa-spin"></i> กำลังวิเคราะห์…</div>';
             return;
         }
-        const cuts = scan.cuts.length ? `<div class="ll_section">ถูกตัดออกจาก prompt</div>${groupHTML(scan.cuts, 'cut')}` : '';
+        const cuts = uniqueCuts.length ? `<div class="ll_section">ถูกตัดออกจาก prompt</div>${groupHTML(uniqueCuts, 'cut')}` : '';
         const near = scan.near.length ? `<div class="ll_section">คีย์หลักตรง แต่ไม่ติด</div>${groupHTML(scan.near, 'near')}` : '';
         body.innerHTML = cuts || near
             ? `<div class="ll_note">เอนทรีที่คีย์หลักตรงกับข้อความ แต่ไม่ได้เข้า prompt ใช้ดูว่าคีย์รอง, group หรืองบ token กันอะไรไว้บ้าง</div>${cuts}${near}`
@@ -2348,7 +2384,7 @@ function aggregate() {
         return a;
     };
     for (const scan of history) {
-        for (const h of scan.hits) {
+        for (const h of dedupeScanItems(scan.hits).unique) {
             const a = touch(h);
             a.hits++;
             a.reasons[h.reason] = (a.reasons[h.reason] ?? 0) + 1;
@@ -2358,7 +2394,7 @@ function aggregate() {
                 if (t === 'mes' || t === 'far') a.src[h.prim.src.who]++; else if (t === 'rec') a.src.rec++; else a.src.other++;
             }
         }
-        for (const n of [...(scan.near ?? []), ...scan.cuts]) {
+        for (const n of dedupeScanItems([...(scan.near ?? []), ...(scan.cuts ?? [])]).unique) {
             const a = touch(n);
             a.near++;
             a.nearWhy[n.why] = (a.nearWhy[n.why] ?? 0) + 1;
@@ -2467,8 +2503,15 @@ function reportMarkdown() {
         lines.push('', '## ไม่เคยติด', '', '| เอนทรี | Lorebook | คีย์ |', '|---|---|---|');
         for (const n of never) lines.push(`| ${cell(n.title)} | ${cell(n.world)} | ${cell(n.keys.join(', '))} |`);
     }
+    const repWarns = [];
+    for (const scan of history) {
+        for (const rec of [...(scan.hits ?? []), ...(scan.cuts ?? [])]) {
+            if (rec?.repeats) repWarns.push(`- **${rec.title}** (${rec.world}): ${formatRepeatWarningTh(rec.repeats)}`);
+        }
+    }
+    if (repWarns.length) lines.push('', '## คำเตือน: เอนทรีติดซ้ำข้ามรอบ / ถูกลบกลางลูป', '', ...[...new Set(repWarns)].slice(0, 40));
     const warn = [];
-    for (const scan of history) for (const h of scan.hits) if (primWarn(h.prim)) warn.push(`- **${h.prim.key}** → ${h.title}: “${h.prim.snip.join('')}”`);
+    for (const scan of history) for (const h of dedupeScanItems(scan.hits).unique) if (primWarn(h.prim)) warn.push(`- **${h.prim.key}** → ${h.title}: “${h.prim.snip.join('')}”`);
     if (warn.length) lines.push('', '## คีย์ที่อาจติดกลางคำอื่น', '', ...[...new Set(warn)].slice(0, 40));
     return lines.join('\n');
 }
