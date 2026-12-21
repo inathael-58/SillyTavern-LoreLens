@@ -136,13 +136,13 @@ test('createScanCollector deduplicates 100 consecutive loop triggers into 1 acti
     assert.equal(rep.firstLoop, 1);
     assert.equal(rep.lastLoop, 100);
     assert.equal(rep.removedMidLoop, true);
-    assert.deepEqual(col.summary(), { repeatedEntries: 1, totalRepeats: 100 });
+    assert.deepEqual(col.summary(), { repeatedEntries: 1, totalRepeats: 100, removedEntries: 0 });
     const warn = formatRepeatWarningTh(rep);
     assert.match(warn, /ติดซ้ำ 100 รอบ/);
     assert.match(warn, /รอบที่ 1–100/);
 });
 
-test('createScanCollector flags alternating activation/cut(budget) and mid-loop removals without duplicate rows', () => {
+test('createScanCollector flags alternating activation/cut(budget) and separates single end-of-scan removal from loop repeats', () => {
     const col = createScanCollector();
     const npc = { world: 'BookA', uid: 9, comment: 'NPC Y', content: 'body' };
     col.record({ k: 'BookA.9', entry: npc, outcome: 'activated', loop: 1, state: 1 });
@@ -155,8 +155,9 @@ test('createScanCollector flags alternating activation/cut(budget) and mid-loop 
     assert.equal(rep.count, 4);
     assert.equal(rep.removedMidLoop, true);
     assert.deepEqual(rep.outcomes, ['activated', 'cut:budget']);
+    assert.deepEqual(col.summary(), { repeatedEntries: 1, totalRepeats: 4, removedEntries: 0 });
 
-    // Single-loop activation later removed before final state
+    // Single-loop activation later removed before final state (e.g. end-of-scan overCap)
     const col2 = createScanCollector();
     col2.record({ k: 'BookA.10', entry: { world: 'BookA', uid: 10 }, outcome: 'activated', loop: 1, state: 1 });
     assert.equal(col2.repeatFor('BookA.10'), null, 'no anomaly before final reconciliation');
@@ -164,7 +165,10 @@ test('createScanCollector flags alternating activation/cut(budget) and mid-loop 
     const rep2 = col2.repeatFor('BookA.10');
     assert.equal(rep2.count, 1);
     assert.equal(rep2.removedMidLoop, true);
-    assert.match(formatRepeatWarningTh(rep2), /ถูกลบออกจาก activated ก่อนจบการสแกน/);
+    assert.deepEqual(col2.summary(), { repeatedEntries: 0, totalRepeats: 0, removedEntries: 1 });
+    const warn2 = formatRepeatWarningTh(rep2);
+    assert.match(warn2, /ถูกตัดออกจาก activated ก่อนส่งเข้า prompt/);
+    assert.doesNotMatch(warn2, /ติดซ้ำ/);
 });
 
 test('dedupeScanItems counts at most 1 hit per entry per scan even for legacy duplicate IndexedDB records', () => {

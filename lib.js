@@ -363,25 +363,28 @@ export function createScanCollector() {
         summary() {
             let repeatedEntries = 0;
             let totalRepeats = 0;
+            let removedEntries = 0;
             for (const rep of repeats.values()) {
-                if (rep.count > 1 || rep.removedMidLoop) {
+                if (rep.count > 1) {
                     repeatedEntries++;
-                    totalRepeats += Math.max(1, rep.count);
+                    totalRepeats += rep.count;
+                } else if (rep.removedMidLoop) {
+                    removedEntries++;
                 }
             }
-            return { repeatedEntries, totalRepeats };
+            return { repeatedEntries, totalRepeats, removedEntries };
         },
     };
 }
 
-/** Thai diagnostic explanation for an entry that repeated across scan loops or was removed mid-loop. */
+/** Thai diagnostic explanation for an entry that repeated across scan loops or was removed before prompt assembly. */
 export function formatRepeatWarningTh(rep) {
     if (!rep || (rep.count <= 1 && !rep.removedMidLoop)) return '';
     if (rep.count > 1) {
         const range = rep.firstLoop === rep.lastLoop ? `รอบที่ ${rep.firstLoop}` : `รอบที่ ${rep.firstLoop}–${rep.lastLoop}`;
         return `เอนทรีนี้ถูกสแกนและติดซ้ำ ${rep.count} รอบในการสแกนเดียว (${range}): มักเกิดจาก extension อื่นลบเอนทรีออกจาก activated กลางลูป (เช่น overCap / cap ต่อเทิร์นที่น้อยกว่าจำนวน constant) ทำให้ ST คิดว่ายังไม่เคยสแกนและดึงกลับมาซ้ำ`;
     }
-    return `เอนทรีนี้ถูกสแกนติดในรอบที่ ${rep.firstLoop} แต่ถูกลบออกจาก activated ก่อนจบการสแกน (มักเกิดจาก extension อื่นตัดออกกลางทาง เช่น overCap หรือเบรกฉุกเฉิน)`;
+    return `เอนทรีนี้ถูกสแกนติดในรอบที่ ${rep.firstLoop} แต่ถูกตัดออกจาก activated ก่อนส่งเข้า prompt (เช่น จาก overCap / จำกัดเอนทรีต่อเทิร์น หรือเบรกฉุกเฉินของ extension อื่น)`;
 }
 
 /**

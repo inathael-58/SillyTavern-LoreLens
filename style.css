@@ -391,6 +391,12 @@
     border: 1px solid var(--ll-border);
     opacity: 0.8;
 }
+#ll_sheet .ll_badge.ll_bad {
+    background: color-mix(in srgb, var(--ll-bad) 22%, transparent);
+    border-color: color-mix(in srgb, var(--ll-bad) 55%, transparent);
+    color: var(--ll-bad);
+    opacity: 1;
+}
 
 #ll_sheet .ll_chips { display: flex; flex-wrap: wrap; gap: 4px; }
 #ll_sheet .ll_chip {

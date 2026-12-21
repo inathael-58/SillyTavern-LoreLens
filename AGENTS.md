@@ -28,7 +28,7 @@ IndexedDB (per-message reports).
 
 ## Build, test, release
 
-- No automated tests. Check changes by reasoning and, for UI, on a phone-width screen.
+- Tests: `node --test test/*.test.mjs` (runs unit tests for pure logic in `lib.js`). Run before every commit; check UI changes on a 375 px phone-width screen.
 - Release: bump `manifest.json` version **and** `const VERSION` in `index.js` together.
 
 ## Watch out
