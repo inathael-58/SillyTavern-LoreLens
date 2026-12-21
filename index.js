@@ -18,7 +18,7 @@
 import { createDiagnostics } from './diagnostics.js';
 import { installThemePalette } from './theme-palette.js';
 import { floatColors, COLOR_MODE_LABELS } from './float-colors.js';
-import { diffPromptMessages, capturePromptTail, matchesCapturedPrompt, formatPromptInspectMarkdown, createScanCollector, formatRepeatWarningTh, dedupeScanItems } from './lib.js';
+import { diffPromptMessages, capturePromptTail, matchesCapturedPrompt, formatPromptInspectMarkdown, createScanCollector, formatRepeatWarningTh, dedupeScanItems, summarizeBookStats } from './lib.js';
 
 const MODULE = 'lore_lens';
 const LOG = '[LoreLens]';
@@ -26,7 +26,7 @@ const DB_NAME = 'LoreLens';
 const DB_STORE = 'chats';
 const MAX_CHATS = 40;
 const EDGE = 8;
-const VERSION = '1.6.2'; // keep in sync with manifest.json
+const VERSION = '1.7.0'; // keep in sync with manifest.json
 const BASE_URL = new URL('.', import.meta.url);
 
 const DEFAULTS = Object.freeze({
@@ -636,6 +636,7 @@ function commit(r) {
     updateButton();
     if (isOpen()) { lastSeen = rec.id; render(); }
     persistSoon();
+    emitUpdated();
 
     if (settings().nearMiss) {
         const job = () => {
@@ -644,6 +645,7 @@ function commit(r) {
             r.sources = null;
             if (isOpen() && history[view.index] === rec) render();
             persistSoon();
+            emitUpdated();
         };
         (globalThis.requestIdleCallback ?? (f => setTimeout(f, 30)))(job, { timeout: 1500 });
     } else {
@@ -651,6 +653,13 @@ function commit(r) {
         r.catalog = null;
         r.sources = null;
     }
+}
+
+function emitUpdated() {
+    if (typeof window === 'undefined' || typeof CustomEvent !== 'function') return;
+    try {
+        window.dispatchEvent(new CustomEvent('lorelens:updated', { detail: { chatId: chatId ?? '', ts: history[0]?.ts ?? 0 } }));
+    } catch { /* ignore */ }
 }
 
 // ---------------------------------------------------------------- storage (IndexedDB, per chat)
@@ -751,6 +760,7 @@ async function loadChat() {
     }
     updateButton();
     if (isOpen()) render();
+    emitUpdated();
 }
 
 // ---------------------------------------------------------------- prompt tokens: who used how much
@@ -3444,11 +3454,17 @@ async function init() {
 }
 
 globalThis.LoreLens = {
+    apiVersion: 1,
     open: openSheet,
     close: closeSheet,
     history: () => history,
     tokens: () => prompts,
     catalog: () => catalog,
+    statsForBook: bookName => summarizeBookStats(history, bookName, { chatId: chatId ?? '' }),
+    statsForEntry: (bookName, uid) => {
+        const b = summarizeBookStats(history, bookName, { chatId: chatId ?? '' });
+        return { scans: b.scans, latestTs: b.latestTs, entry: b.entries[String(uid)] ?? null };
+    },
     report: reportMarkdown,
     openReport,
     messageReport: messageReportMarkdown,
