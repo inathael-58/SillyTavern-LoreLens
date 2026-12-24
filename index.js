@@ -15,6 +15,7 @@
  * uses (case sensitivity, whole words, /regex/ keys, scan depth, macros).
  */
 
+import { copyText } from './copy-text.js';
 import { createDiagnostics } from './diagnostics.js';
 import { installThemePalette } from './theme-palette.js';
 import { floatColors, COLOR_MODE_LABELS } from './float-colors.js';
@@ -2861,23 +2862,6 @@ function installMessageButtons() {
 
 // ---------------------------------------------------------------- actions
 
-async function copyText(text) {
-    try {
-        await navigator.clipboard.writeText(text);
-        return true;
-    } catch {
-        const ta = document.createElement('textarea');
-        ta.value = text;
-        ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0;';
-        document.body.appendChild(ta);
-        ta.select();
-        let ok = false;
-        try { ok = document.execCommand('copy'); } catch { /* ignore */ }
-        ta.remove();
-        return ok;
-    }
-}
-
 function download(name, text, type) {
     const url = URL.createObjectURL(new Blob([text], { type }));
     const a = document.createElement('a');
@@ -2999,7 +2983,9 @@ async function onBodyClick(e) {
             if (rec) openEntry(rec.world, rec.uid, e);
         } else if (act === 'copy-entry' && row) {
             const rec = findRec(row.dataset.kind, row.dataset.k);
-            if (rec && await copyText(recText(rec))) toast.ok('คัดลอกแล้ว');
+            if (!rec) return;
+            if (await copyText(recText(rec))) toast.ok('คัดลอกแล้ว');
+            else toast.warn('คัดลอกเอนทรีไม่ได้');
         } else if (act === 'copy-md') {
             if (await copyText(reportMarkdown())) toast.ok('คัดลอกรายงานแล้ว (Markdown)'); else toast.warn('คัดลอกไม่ได้ ลองปุ่ม .md แทน');
         } else if (act === 'dl-md') {
@@ -3389,7 +3375,7 @@ async function reloadWithFreshFiles() {
     try {
         // cache: 'reload' fetches from the server and overwrites the browser's cached copy,
         // so the page reload below picks up the new files.
-        await Promise.all(['index.js', 'lib.js', 'diagnostics.js', 'theme-palette.js', 'float-colors.js', 'style.css', 'manifest.json'].map(f =>
+        await Promise.all(['index.js', 'lib.js', 'copy-text.js', 'diagnostics.js', 'theme-palette.js', 'float-colors.js', 'style.css', 'manifest.json'].map(f =>
             fetch(new URL(f, BASE_URL), { cache: 'reload' }).catch(() => null)));
     } finally {
         location.reload();
